@@ -846,6 +846,7 @@ class TelaPrincipalLeitora(Screen):
         self.re_read_popup = None
         self.baseline_save_popup = None
         self.high_dose_popup = None
+        self.high_dose_filter_reminder_popup = None
         self.high_dose_restart_button = None
         self.high_dose_restart_locked = False
         self._comando_parametros_normal = COMANDO_PARAMETROS_PADRAO
@@ -1825,6 +1826,8 @@ class TelaPrincipalLeitora(Screen):
                 self._resetar_estado_alta_dose()
             if was_high_dose:
                 self._restaurar_parametros_apos_alta_dose()
+                if final_status == "CONCLUIDO":
+                    self._abrir_lembrete_fechar_filtro()
 
     def salvar_log(self, mensagem):
         if self.log_arquivo:
@@ -2634,6 +2637,36 @@ class TelaPrincipalLeitora(Screen):
         self.high_dose_popup = popup
         self.high_dose_restart_button = button
         button.bind(on_release=self._confirmar_filtro_alta_dose)
+        popup.open()
+        return popup
+
+    def _abrir_lembrete_fechar_filtro(self):
+        if self.high_dose_filter_reminder_popup is not None:
+            return self.high_dose_filter_reminder_popup
+        content = BoxLayout(orientation="vertical", spacing=10, padding=14)
+        message = Label(
+            text=(
+                "A leitura de alta dose foi concluída.\n\n"
+                "Feche o filtro antes de iniciar a próxima leitura.\n\n"
+                "Após fechar o filtro, pressione OK."
+            ),
+            halign="center",
+        )
+        message.bind(size=lambda widget, size: setattr(widget, "text_size", (size[0], None)))
+        content.add_widget(message)
+        button = Button(text="OK", size_hint_y=None, height=46)
+        content.add_widget(button)
+        popup = PopupAltaDose(
+            title="Fechar filtro",
+            content=content,
+            size_hint=(0.72, 0.48),
+            auto_dismiss=False,
+        )
+        self.high_dose_filter_reminder_popup = popup
+        button.bind(on_release=popup.dismiss)
+        popup.bind(
+            on_dismiss=lambda *_args: setattr(self, "high_dose_filter_reminder_popup", None)
+        )
         popup.open()
         return popup
 

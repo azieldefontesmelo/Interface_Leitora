@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from kivy.clock import Clock
 from openpyxl import load_workbook
@@ -98,6 +99,8 @@ class InterfaceModeTestCase(unittest.TestCase):
         self.main.current_measurement_id = None
         self.main.applied_parameters = None
         self.main._resetar_estado_alta_dose()
+        if self.main.high_dose_filter_reminder_popup is not None:
+            self.main.high_dose_filter_reminder_popup.dismiss()
         self.main.last_dose_details = None
         self.main.fled_by_pled = dict(interface_OSL.FLED_PADRAO_POR_PLED)
         self.main.active_test_session_id = None
@@ -170,9 +173,9 @@ class InterfaceModeTestCase(unittest.TestCase):
         self.main.processar_frame("#L1%D471&")
 
         measurement = self.database.get_measurement(measurement_id)
-        self.assertEqual(measurement["dose_msv"], 190)
-        self.assertIn("Alta dose; Fred=100", measurement["notes"])
-        self.assertEqual(self.main.ids.label_dose.text, "190.000")
+        self.assertEqual(measurement["dose_msv"], 8)
+        self.assertIn("Alta dose; Fred=1", measurement["notes"])
+        self.assertEqual(self.main.ids.label_dose.text, "8.000")
         self.assertEqual(self.main.last_dose_details["mode"], "Alta dose")
         self.assertEqual(self.main.high_dose_state, interface_OSL.ESTADO_LEITURA_NORMAL)
         self.assertGreaterEqual(serial_port.flush_count, 3)
@@ -269,7 +272,7 @@ class InterfaceModeTestCase(unittest.TestCase):
 
         self.main.botao_leitura()
         self.main.processar_frame(interface_OSL.FRAME_ALTA_DOSE)
-        self.assertEqual(self.root.get_screen("parametros").ids.potencia_input.text, "1")
+        self.assertEqual(self.root.get_screen("parametros").ids.potencia_input.text, "4")
         self.assertTrue(self.main._confirmar_filtro_alta_dose())
         self.main.processar_frame("#L1%A2&")
         self.main.processar_frame("#L1%E45&")
@@ -300,6 +303,86 @@ class InterfaceModeTestCase(unittest.TestCase):
             ),
             1,
         )
+
+    def test_filter_reminder_after_each_completed_high_dose_reading(self):
+        serial_port = FakeSerial()
+        self.main.serial_connection = serial_port
+        previous_popup = None
+        for ending in ("last_sample", "reader_frame"):
+            with self.subTest(ending=ending):
+                self.main.ids.nome_arquivo_input.text = f"filter-reminder-{ending}.txt"
+                self.main.botao_leitura()
+                measurement_id = self.main.current_measurement_id
+                self.main.processar_frame(interface_OSL.FRAME_ALTA_DOSE)
+                self.assertIsNone(self.main.high_dose_filter_reminder_popup)
+                self.assertTrue(self.main._confirmar_filtro_alta_dose())
+                self.assertIsNone(self.main.high_dose_filter_reminder_popup)
+                self.main.processar_frame("#L1%A2&")
+                self.main.processar_frame("#L1%E45&")
+                self.assertIsNone(self.main.high_dose_filter_reminder_popup)
+                self.main.f_fechar_log = ending == "last_sample"
+                self.main.processar_frame("#L1%D471&")
+                if ending == "reader_frame":
+                    self.assertIsNone(self.main.high_dose_filter_reminder_popup)
+                    self.main.processar_frame("#L1%I0000000&")
+
+                popup = self.main.high_dose_filter_reminder_popup
+                self.assertIsNotNone(popup)
+                self.assertIsNot(popup, previous_popup)
+                self.assertEqual(self.database.get_measurement(measurement_id)["status"], "CONCLUIDO")
+                self.assertFalse(self.main.acquisition_active)
+                self.assertIsNone(self.main.log_arquivo)
+                self.assertEqual(self.main.high_dose_state, interface_OSL.ESTADO_LEITURA_NORMAL)
+                self.assertEqual(serial_port.writes[-1], b"#S1%M1G4L03000P4Z05000Q4&")
+                self.assertEqual(popup.title, "Fechar filtro")
+                popup_text = "\n".join(
+                    widget.text for widget in popup.content.children
+                    if hasattr(widget, "text")
+                )
+                self.assertIn("Feche o filtro antes de iniciar a próxima leitura.", popup_text)
+                self.assertFalse(popup.auto_dismiss)
+                self.assertTrue(popup._handle_keyboard(None, 27))
+                self.main.fechar_log()
+                self.assertIs(self.main.high_dose_filter_reminder_popup, popup)
+
+                writes_before_ok = list(serial_port.writes)
+                popup.content.children[0].dispatch("on_release")
+                self.assertIsNone(self.main.high_dose_filter_reminder_popup)
+                self.assertEqual(serial_port.writes, writes_before_ok)
+                previous_popup = popup
+
+    def test_normal_reading_does_not_show_filter_reminder(self):
+        self.main.serial_connection = FakeSerial()
+        self.main.ids.nome_arquivo_input.text = "normal-no-filter-reminder.txt"
+        self.main.botao_leitura()
+        measurement_id = self.main.current_measurement_id
+        self.main.processar_frame("#L1%A2&")
+        self.main.processar_frame("#L1%E45&")
+        self.main.processar_frame("#L1%D471&")
+        self.main.processar_frame("#L1%I0000000&")
+        self.assertEqual(self.database.get_measurement(measurement_id)["status"], "CONCLUIDO")
+        self.assertIsNone(self.main.high_dose_filter_reminder_popup)
+
+    def test_unsuccessful_high_dose_does_not_show_completion_reminder(self):
+        for ending in ("stop", "saturation", "save_error"):
+            with self.subTest(ending=ending):
+                self.main.serial_connection = FakeSerial()
+                self.main.ids.nome_arquivo_input.text = f"no-filter-reminder-{ending}.txt"
+                self.main.botao_leitura()
+                measurement_id = self.main.current_measurement_id
+                self.main.processar_frame(interface_OSL.FRAME_ALTA_DOSE)
+                self.assertTrue(self.main._confirmar_filtro_alta_dose())
+                self.main.processar_frame("#L1%A2&")
+                if ending == "stop":
+                    self.main.botao_stop()
+                elif ending == "saturation":
+                    self.main.processar_frame(interface_OSL.FRAME_ALTA_DOSE)
+                else:
+                    with patch.object(self.main, "_finalizar_medicao", side_effect=ValueError("falha simulada")):
+                        self.main.processar_frame("#L1%I0000000&")
+                expected_status = "INTERROMPIDO" if ending == "stop" else "ERRO"
+                self.assertEqual(self.database.get_measurement(measurement_id)["status"], expected_status)
+                self.assertIsNone(self.main.high_dose_filter_reminder_popup)
 
     def test_fled_is_loaded_edited_and_persisted_per_pled(self):
         setup = self.root.get_screen("parametros")
