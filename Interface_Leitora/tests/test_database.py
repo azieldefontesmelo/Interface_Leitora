@@ -683,6 +683,50 @@ class DatabaseTestCase(unittest.TestCase):
         self.assertEqual(len(self.database.search_personal_doses()), 1)
         self.assertEqual(len(self.database.search_backgrounds()), 1)
 
+    def test_session_can_be_finalized_with_a_single_channel(self):
+        self.register_valid_records()
+        session_id = uuid4().hex
+        self.assertIsNone(self.database.finalize_test_session(session_id))
+        hp007_id = self.add_valid_measurement(
+            dose_msv=0.5,
+            dose_channel="HP007",
+            test_session_id=session_id,
+        )
+        self.assertIsNone(self.database.sync_measurement_history(hp007_id))
+
+        history = self.database.finalize_test_session(session_id)
+
+        self.assertIsNone(history["hp10_dos"])
+        self.assertIsNone(history["hp10_measurement_id"])
+        self.assertEqual(history["hp007_dos"], 0.5)
+        self.assertEqual(history["hp007_measurement_id"], hp007_id)
+        self.assertEqual(history["dose_dos"], 0.5)
+        self.assertEqual(history["status_dos"], READY_FOR_USE_STATUS)
+        # Finalizar de novo não duplica o histórico.
+        self.assertEqual(
+            self.database.finalize_test_session(session_id)["id"],
+            history["id"],
+        )
+        self.assertEqual(len(self.database.search_personal_doses()), 1)
+        with self.assertRaises(ValueError):
+            self.database.save_personal_dose_as_baseline(history["id"])
+
+    def test_finalize_ignores_background_and_unfinished_channels(self):
+        self.register_valid_records()
+        session_id = uuid4().hex
+        self.add_valid_measurement(
+            reading_type="BACKGROUND",
+            test_session_id=session_id,
+        )
+        self.add_valid_measurement(
+            dose_channel="HP007",
+            status="INTERROMPIDO",
+            test_session_id=session_id,
+        )
+        self.assertIsNone(self.database.finalize_test_session(session_id))
+        self.assertEqual(self.database.search_personal_doses(), [])
+        self.assertEqual(self.database.search_backgrounds(), [])
+
     def test_legacy_history_rows_are_collapsed_to_one_row_per_session(self):
         self.register_valid_records()
         session_id = uuid4().hex

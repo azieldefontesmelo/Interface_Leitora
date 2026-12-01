@@ -905,10 +905,17 @@ ScreenManager:
                                 on_text: root.atualizar_observacao_arquivo(self.text)
 
             GridLayout:
-                cols: 2
+                cols: 3
                 size_hint_y: None
                 height: "52dp"
                 spacing: 8
+
+                Button:
+                    id: finish_test_button
+                    text: "Finalizar leitura"
+                    # Permite encerrar o dosímetro com uma só grandeza lida.
+                    disabled: root.test_mode != "DOSIMETER_ID" or not root.test_session_active or root.baseline_mode_active or root.acquisition_active
+                    on_release: app.root.get_screen("main").finalizar_teste()
 
                 Button:
                     id: erase_button

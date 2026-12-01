@@ -2388,11 +2388,52 @@ class Database:
             ).fetchone()
         return dict(baseline)
 
+    def finalize_test_session(
+        self,
+        test_session_id: str,
+    ) -> dict[str, Any] | None:
+        """Consolidate a personal-dose session with the channels already read.
+
+        Usado quando o operador encerra o teste sem ler as duas grandezas. A
+        grandeza ausente fica ``NULL`` no histórico. Retorna ``None`` quando
+        não há nenhuma aquisição concluída na sessão.
+        """
+        clean_session_id = str(test_session_id or "").strip()
+        if not clean_session_id:
+            raise ValueError("test_session_id inválido")
+        with self.connect() as connection:
+            latest = connection.execute(
+                """
+                SELECT id
+                FROM measurements
+                WHERE test_session_id = ?
+                  AND test_mode = 'DOSIMETER_ID'
+                  AND reading_type = 'PERSONAL_DOSE'
+                  AND status = 'CONCLUIDO'
+                  AND dose_channel IN ('HP10', 'HP007')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (clean_session_id,),
+            ).fetchone()
+        if latest is None:
+            return None
+        return self.sync_measurement_history(
+            int(latest["id"]),
+            allow_partial=True,
+        )
+
     def sync_measurement_history(
         self,
         measurement_id: int,
+        *,
+        allow_partial: bool = False,
     ) -> dict[str, Any] | None:
-        """Consolidate a dosimeter session after both channels are complete."""
+        """Consolidate a dosimeter session after both channels are complete.
+
+        Com ``allow_partial=True`` uma sessão de dose pessoal é consolidada
+        mesmo que só uma grandeza tenha sido concluída.
+        """
         clean_id = int(measurement_id)
         with self.connect() as connection:
             measurement = connection.execute(
@@ -2435,8 +2476,47 @@ class Database:
             by_channel: dict[str, sqlite3.Row] = {}
             for acquisition in acquisitions:
                 by_channel.setdefault(acquisition["dose_channel"], acquisition)
-            if set(by_channel) != VALID_DOSE_CHANNELS:
+            partial = allow_partial and reading_type == "PERSONAL_DOSE"
+            if not by_channel or (
+                not partial and set(by_channel) != VALID_DOSE_CHANNELS
+            ):
                 return None
+
+            if set(by_channel) != VALID_DOSE_CHANNELS:
+                # Sessão encerrada pelo operador com uma única grandeza.
+                read = list(by_channel.values())
+                hp10 = by_channel.get("HP10")
+                hp007 = by_channel.get("HP007")
+                doses = [float(row["dose_msv"]) for row in read]
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO historico_dose (
+                        measurement_id, test_session_id,
+                        hp10_measurement_id, hp007_measurement_id,
+                        time_dos, dosimeter_id, hp10_dos, hp007_dos,
+                        dose_dos, status_dos, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        read[0]["id"],
+                        test_session_id,
+                        hp10["id"] if hp10 else None,
+                        hp007["id"] if hp007 else None,
+                        max(row["measured_at"] for row in read),
+                        measurement["dosimeter_id"],
+                        hp10["dose_msv"] if hp10 else None,
+                        hp007["dose_msv"] if hp007 else None,
+                        max(doses),
+                        self._personal_dose_status(*doses),
+                        utc_now(),
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM historico_dose WHERE test_session_id = ?",
+                    (test_session_id,),
+                ).fetchone()
+                return dict(row) if row else None
 
             hp10 = by_channel["HP10"]
             hp007 = by_channel["HP007"]

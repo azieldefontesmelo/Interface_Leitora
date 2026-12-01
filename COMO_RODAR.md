@@ -138,8 +138,9 @@ SQL manualmente.
 8. Clique em **Start**.
 
 No modo Dosímetro ID, a leitora e o dosímetro precisam estar cadastrados,
-ativos e dentro do período de validade. O teste só é consolidado depois das
-leituras de Hp(10) e Hp(0,07).
+ativos e dentro do período de validade. O teste é consolidado depois das
+leituras de Hp(10) e Hp(0,07), ou com uma só grandeza ao clicar em
+**Finalizar leitura**.
 
 ## 7. Testar sem o equipamento físico
 

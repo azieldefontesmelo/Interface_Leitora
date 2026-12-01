@@ -106,8 +106,8 @@ histórico mesmo que o cadastro seja alterado posteriormente.
 
 ### Sessão Hp(10) + Hp(0,07)
 
-Cada teste de dosímetro possui um `test_session_id` e só termina quando as duas
-grandezas forem concluídas:
+Cada teste de dosímetro possui um `test_session_id`. Ele termina sozinho quando
+as duas grandezas são concluídas, ou antes, pelo botão **Finalizar leitura**:
 
 1. O operador escolhe Hp(10) ou Hp(0,07) e inicia a aquisição.
 2. Durante a aquisição, a interface mostra `Lendo Hp(10)...` ou
@@ -116,6 +116,14 @@ grandezas forem concluídas:
 4. Stop, erro ou interrupção não concluem a grandeza; o operador deve repeti-la.
 5. Depois das duas aquisições concluídas, o banco cria um único registro
    consolidado para a sessão.
+6. **Finalizar leitura** encerra o dosímetro sem exigir a segunda grandeza: o
+   histórico é gravado só com a grandeza concluída (a outra fica `—`). Sem
+   nenhuma grandeza concluída, a sessão é descartada e nada é gravado.
+
+Ao voltar ao modo Dosímetro ID ou de outra tela, o código que já está no campo
+é validado de novo. Cada Start relê o dosímetro e a leitora no banco, então um
+RCF, ECC ou BL alterado na tela Banco de dados vale já na próxima aquisição,
+inclusive na segunda grandeza de uma sessão aberta.
 
 O nome automático contém tipo, grandeza, data, hora e microssegundos:
 
@@ -211,15 +219,28 @@ Entre os dados gravados estão:
 
 #### `historico_dose`
 
-Guarda o resultado consolidado da sessão de Integral da Área. O registro só é
-criado quando existem aquisições `CONCLUIDO` para HP10 e HP007 na mesma sessão.
+Guarda o resultado consolidado da sessão de Integral da Área. O registro é
+criado quando existem aquisições `CONCLUIDO` para HP10 e HP007 na mesma sessão,
+ou quando o operador usa **Finalizar leitura** com uma só grandeza concluída.
 Mantém os dois valores, os IDs das duas medições e calcula o status do par
 Hp(10)/Hp(0,07) avaliando cada grandeza: `Need to Erase` se alguma dose for
 menor que 0,01 mSv, `Ready to Use` quando ambas estiverem entre 0,01 e 2 mSv,
 e `Need to Re-read` se alguma dose for maior ou igual a 2 mSv (prioridade para
-o aviso de releitura). Para doses abaixo de 0,01 mSv, a interface pergunta se
-a leitura deve ser salva como linha de base usando as contagens; para doses a
-partir de 2 mSv, alerta que a leitura deve ser refeita.
+o aviso de releitura). Quando as duas grandezas ficam abaixo de 0,01 mSv, a
+interface pergunta se a leitura deve ser salva como linha de base usando as
+contagens. Se só uma ficar abaixo de 0,01 mSv, o par não pode virar linha de
+base: a interface avisa que a leitura foi salva e sugere conferir LED e
+posicionamento. Para doses a partir de 2 mSv, alerta que a leitura deve ser
+refeita.
+
+### Alta dose
+
+O botão **Ler alta dose** (tela de parâmetros) só age com uma leitura em
+andamento. Ele envia Stop à leitora antes da configuração de alta dose, para
+que as amostras da leitura anterior não se misturem com as da leitura
+reiniciada. Depois que o operador foi instruído a ajustar o filtro, ao fim da
+leitura (concluída, interrompida ou com erro) aparece o lembrete
+**Voltar o filtro** para a posição de saturação.
 
 ### Modo Ref Light
 

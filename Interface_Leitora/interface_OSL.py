@@ -845,10 +845,14 @@ class TelaPrincipalLeitora(Screen):
         self.bl_selection_popup = None
         self.re_read_popup = None
         self.baseline_save_popup = None
+        self.mixed_dose_popup = None
         self.high_dose_popup = None
         self.high_dose_filter_reminder_popup = None
         self.high_dose_restart_button = None
         self.high_dose_restart_locked = False
+        # Verdadeiro desde que o operador foi instruído a mexer no filtro até
+        # o fim da leitura; decide se o lembrete de voltar o filtro aparece.
+        self.high_dose_filter_moved = False
         self._comando_parametros_normal = COMANDO_PARAMETROS_PADRAO
         self.last_dose_details = None
         self.fled_by_pled = dict(FLED_PADRAO_POR_PLED)
@@ -919,7 +923,53 @@ class TelaPrincipalLeitora(Screen):
             self._invalidar_dosimetro(
                 "Aguardando leitura do código de barras"
             )
+            # O código lido antes de trocar de modo continua no campo. Sem
+            # revalidar, o Start ficava bloqueado pedindo um código que já
+            # estava lá, porque on_text não dispara para o mesmo texto.
+            self._revalidar_codigo_no_campo()
             self.agendar_foco_dosimetro()
+
+    def _revalidar_codigo_no_campo(self):
+        """Valida de novo o código já digitado, relendo o banco."""
+        try:
+            text = self.ids.dosimeter_id_input.text
+        except KeyError:
+            return False
+        if not scanner_text(text):
+            return False
+        return self.confirmar_codigo_dosimetro()
+
+    def on_pre_enter(self, *_args):
+        """Ao voltar de outra tela, recarrega dosímetro e leitora do banco.
+
+        Assim um RCF, ECC ou BL alterado na tela Banco de dados vale já na
+        próxima leitura, e o Start não fica bloqueado com o código no campo.
+        """
+        if self.test_mode != "DOSIMETER_ID":
+            return
+        if self.log_arquivo or self.acquisition_active:
+            return
+        if self.test_session_active:
+            try:
+                self._recarregar_cadastros_da_sessao()
+            except (OSError, sqlite3.Error, RuntimeError, TypeError, ValueError) as error:
+                self.dosimeter_status = str(error)
+            return
+        self._revalidar_codigo_no_campo()
+
+    def _recarregar_cadastros_da_sessao(self):
+        """Relê dosímetro e leitora validados, mantendo a sessão aberta."""
+        if not (self.validated_dosimeter and self.validated_reader):
+            return
+        database = self.obter_database()
+        self.validated_dosimeter = database.get_valid_dosimeter_for_test(
+            self.validated_dosimeter["dosimeter_id"]
+        )
+        self.validated_reader = database.get_valid_reader_for_test(
+            self.validated_reader["reader_id"]
+        )
+        self.loaded_rcf = self._formatar_coeficiente(self.validated_reader["rcf"])
+        self._atualizar_parametros_grandeza()
 
     def botao_apagar(self):
         if self.log_arquivo:
@@ -1589,6 +1639,13 @@ class TelaPrincipalLeitora(Screen):
         ):
             if not self.confirmar_codigo_dosimetro():
                 raise ValueError(self.dosimeter_status)
+        else:
+            # Usa sempre os valores atuais do banco (RCF, ECC, BL), mesmo que
+            # tenham sido alterados depois da leitura do código de barras.
+            try:
+                self._recarregar_cadastros_da_sessao()
+            except (OSError, sqlite3.Error, RuntimeError) as error:
+                raise ValueError(f"Erro ao recarregar cadastros: {error}") from error
         dosimeter_id = self.validated_dosimeter["dosimeter_id"]
         if self.baseline_mode_active and (
             self._contagem_bl_atual() >= self._meta_bl_atual()
@@ -1826,8 +1883,11 @@ class TelaPrincipalLeitora(Screen):
                 self._resetar_estado_alta_dose()
             if was_high_dose:
                 self._restaurar_parametros_apos_alta_dose()
-                if final_status == "CONCLUIDO":
-                    self._abrir_lembrete_fechar_filtro()
+            if self.high_dose_filter_moved:
+                # Lembra mesmo quando a leitura de alta dose foi interrompida
+                # ou deu erro: o filtro já saiu da posição de saturação.
+                self.high_dose_filter_moved = False
+                self._abrir_lembrete_fechar_filtro(final_status)
 
     def salvar_log(self, mensagem):
         if self.log_arquivo:
@@ -2103,10 +2163,68 @@ class TelaPrincipalLeitora(Screen):
         popup.open()
         return popup
 
+    @staticmethod
+    def _pode_salvar_como_baseline(history):
+        """BL em contagens só faz sentido quando as duas grandezas são baixas.
+
+        O banco recusa salvar um par em que uma grandeza tenha dose
+        (``dose_dos`` é a maior das duas). Oferecer a opção nesse caso fazia o
+        operador clicar em "Sim" e a gravação falhar.
+        """
+        if not history or history.get("status_dos") != PERSONAL_DOSE_STATUS:
+            return False
+        if history.get("hp10_dos") is None or history.get("hp007_dos") is None:
+            return False
+        return float(history["dose_dos"]) < 0.01
+
+    def _mostrar_aviso_dose_mista(self, history):
+        """Explain a pair with one channel below 0.01 mSv and the other above."""
+        if (
+            not history
+            or history.get("status_dos") != PERSONAL_DOSE_STATUS
+            or history.get("hp10_dos") is None
+            or history.get("hp007_dos") is None
+            or self._pode_salvar_como_baseline(history)
+        ):
+            return None
+        channel_doses = self._formatar_doses_historico(history)
+        content = BoxLayout(orientation="vertical", spacing="12dp", padding="16dp")
+        message = Label(
+            text=(
+                f"{channel_doses}\n\n"
+                "A leitura foi salva no histórico de dose.\n"
+                "Uma grandeza ficou abaixo de 0,01 mSv e a outra não, por isso "
+                "o par não pode virar linha de base.\n"
+                "Se o valor baixo não for esperado, confira o LED e o "
+                "posicionamento e refaça a leitura."
+            ),
+            halign="center",
+            valign="middle",
+        )
+        message.bind(
+            size=lambda widget, size: setattr(widget, "text_size", (size[0], None))
+        )
+        content.add_widget(message)
+        close_button = Button(text="OK", size_hint_y=None, height="42dp")
+        content.add_widget(close_button)
+        if self.mixed_dose_popup is not None:
+            self.mixed_dose_popup.dismiss()
+        popup = Popup(
+            title="Doses muito diferentes entre as grandezas",
+            content=content,
+            size_hint=(0.78, 0.5),
+            auto_dismiss=False,
+        )
+        self.mixed_dose_popup = popup
+        close_button.bind(on_release=popup.dismiss)
+        popup.bind(on_dismiss=lambda *_args: setattr(self, "mixed_dose_popup", None))
+        popup.open()
+        return popup
+
     def _mostrar_confirmacao_baseline(self, history):
         """Ask whether a sub-background personal dose should become BL counts."""
-        if not history or history.get("status_dos") != PERSONAL_DOSE_STATUS:
-            return None
+        if not self._pode_salvar_como_baseline(history):
+            return self._mostrar_aviso_dose_mista(history)
 
         dose = float(history["dose_dos"])
         channel_doses = self._formatar_doses_historico(history)
@@ -2217,9 +2335,54 @@ class TelaPrincipalLeitora(Screen):
         self._atualizar_parametros_grandeza()
         self.dosimeter_status = (
             f"{self._nome_grandeza(completed_channel)} concluído • "
-            f"faça a leitura de {self._nome_grandeza(missing_channel)}"
+            f"leia {self._nome_grandeza(missing_channel)} ou pressione "
+            "Finalizar leitura"
         )
         self.start_allowed = True
+
+    def finalizar_teste(self):
+        """Encerra a sessão do dosímetro sem exigir as duas grandezas.
+
+        Com uma grandeza concluída, grava o histórico só com ela. Sem
+        nenhuma concluída, apenas libera o próximo dosímetro.
+        """
+        if self.test_mode != "DOSIMETER_ID" or not self.test_session_active:
+            self.atualizar_status("Não há leitura de dosímetro para finalizar.")
+            return False
+        if self.log_arquivo or self.acquisition_active:
+            self.atualizar_status(
+                "Finalize ou interrompa a aquisição atual antes de finalizar a leitura."
+            )
+            return False
+        if self.baseline_mode_active:
+            self.atualizar_status(
+                "No modo BL, use Finalizar modo BL para encerrar."
+            )
+            return False
+
+        history = None
+        if self.hp10_complete or self.hp007_complete:
+            try:
+                history = self.obter_database().finalize_test_session(
+                    self.active_test_session_id
+                )
+            except (OSError, sqlite3.Error, RuntimeError, TypeError, ValueError) as error:
+                self.atualizar_status(f"Erro ao finalizar leitura: {error}")
+                return False
+
+        self.preparar_proximo_dosimetro()
+        if history is None:
+            self.atualizar_status(
+                "Leitura finalizada sem grandezas concluídas; nada foi gravado no histórico."
+            )
+            return True
+        self._mostrar_alerta_releitura(history)
+        self._mostrar_confirmacao_baseline(history)
+        self.atualizar_status(
+            "Leitura finalizada e salva no histórico • "
+            + self._formatar_doses_historico(history).replace("\n", " • ")
+        )
+        return True
 
     def abrir_selecao_bl(self):
         if not self.baseline_mode_active:
@@ -2640,15 +2803,21 @@ class TelaPrincipalLeitora(Screen):
         popup.open()
         return popup
 
-    def _abrir_lembrete_fechar_filtro(self):
+    def _abrir_lembrete_fechar_filtro(self, final_status="CONCLUIDO"):
         if self.high_dose_filter_reminder_popup is not None:
             return self.high_dose_filter_reminder_popup
         content = BoxLayout(orientation="vertical", spacing=10, padding=14)
+        situacao = (
+            "A leitura de alta dose foi concluída."
+            if final_status == "CONCLUIDO"
+            else "A leitura de alta dose foi encerrada sem concluir."
+        )
         message = Label(
             text=(
-                "A leitura de alta dose foi concluída.\n\n"
-                "Feche o filtro antes de iniciar a próxima leitura.\n\n"
-                "Após fechar o filtro, pressione OK."
+                f"{situacao}\n\n"
+                "Volte o filtro para a posição de saturação antes de "
+                "iniciar a próxima leitura.\n\n"
+                "Após voltar o filtro, pressione OK."
             ),
             halign="center",
         )
@@ -2657,7 +2826,7 @@ class TelaPrincipalLeitora(Screen):
         button = Button(text="OK", size_hint_y=None, height=46)
         content.add_widget(button)
         popup = PopupAltaDose(
-            title="Fechar filtro",
+            title="Voltar o filtro",
             content=content,
             size_hint=(0.72, 0.48),
             auto_dismiss=False,
@@ -2723,6 +2892,7 @@ class TelaPrincipalLeitora(Screen):
             )
             return
         self._definir_estado_alta_dose(ESTADO_ALTA_DOSE_AGUARDANDO_FILTRO)
+        self.high_dose_filter_moved = True
         self._abrir_popup_alta_dose()
 
     def _reinicializar_tentativa_alta_dose(self):
@@ -2793,6 +2963,24 @@ class TelaPrincipalLeitora(Screen):
             "EVENTO",
             "Alta dose acionada manualmente pela tela de parâmetros",
         )
+        if self.high_dose_state in ESTADOS_ALTA_DOSE_PENDENTE:
+            self.atualizar_status("O fluxo de alta dose já está aguardando o filtro.")
+            return True
+        if not self.log_arquivo or not self.acquisition_active:
+            self.atualizar_status(
+                "Inicie a leitura (Start) antes de acionar Ler alta dose."
+            )
+            return False
+        # No acionamento manual o controlador não detectou saturação e
+        # continua lendo. Sem parar, as amostras da leitura antiga se
+        # misturavam com as da leitura reiniciada e a leitora entregava duas
+        # respostas para o mesmo dosímetro.
+        if not self.enviar_serial(COMANDOS_SUDO["stop"], finalizar_em_erro=False):
+            self.fechar_log(
+                status="ERRO",
+                notes="ERRO TX ao parar a leitura para alta dose",
+            )
+            return False
         self.processar_frame(FRAME_ALTA_DOSE)
         return self.high_dose_state != ESTADO_LEITURA_NORMAL
 
@@ -4128,7 +4316,7 @@ class TelaBancoDados(Screen):
         self.pesquisar_dosimetros()
         self.dosimeter_message = message
 
-    def pesquisar_dosimetros(self):
+    def pesquisar_dosimetros(self, selecionar=True):
         try:
             rows = self.obter_database().search_dosimeters(
                 text=self.ids.db_dosimeter_search.text
@@ -4157,7 +4345,8 @@ class TelaBancoDados(Screen):
             )
             return
         if (
-            len(rows) == 1
+            selecionar
+            and len(rows) == 1
             and search_text
             and rows[0]["dosimeter_id"] == search_text
         ):
@@ -4203,14 +4392,16 @@ class TelaBancoDados(Screen):
         if record is None:
             if len(dosimeter_id) != 10 or not dosimeter_id.isascii() or not dosimeter_id.isdigit():
                 return False
-            self._preparar_novo_dosimetro(dosimeter_id)
-            self.ids.db_dosimeter_search.text = dosimeter_id
-            self.dosimeter_message = (
-                "Dosímetro não cadastrado; formulário preenchido com valores padrão"
-            )
-            return True
+        # A tabela abaixo do formulário precisa mostrar o dosímetro que
+        # acabou de ser lido, e não o resultado da pesquisa anterior.
         self.ids.db_dosimeter_search.text = dosimeter_id
-        self.selecionar_dosimetro(record)
+        same_record = (
+            record is not None
+            and record["dosimeter_id"] == self._editing_dosimeter_id
+        )
+        # Se o dosímetro já está em edição, não recarrega o formulário para
+        # não apagar ECC/BL digitados e ainda não salvos.
+        self.pesquisar_dosimetros(selecionar=not same_record)
         return True
 
     def selecionar_dosimetro(self, record):
@@ -4339,6 +4530,13 @@ class TelaBancoDados(Screen):
         }
         saved_id = None
         try:
+            if self._editing_reader_id is None and reader_id.strip():
+                # Leitora digitada sem ser selecionada antes: salvar deve
+                # atualizar o cadastro existente em vez de recusar como
+                # "Leitora já cadastrada".
+                existing = self.obter_database().get_reader(reader_id)
+                if existing is not None:
+                    self._editing_reader_id = existing["reader_id"]
             if self._editing_reader_id is None:
                 self.obter_database().register_reader(reader_id, **values)
                 saved_id = reader_id.strip()
@@ -4363,7 +4561,7 @@ class TelaBancoDados(Screen):
         self.reader_message = message
         self._refresh_main_readers()
 
-    def pesquisar_leitoras(self):
+    def pesquisar_leitoras(self, selecionar=True):
         try:
             rows = self.obter_database().search_readers(
                 text=self.ids.db_reader_search.text
@@ -4383,7 +4581,8 @@ class TelaBancoDados(Screen):
         )
         search_text = self.ids.db_reader_search.text.strip()
         if (
-            len(rows) == 1
+            selecionar
+            and len(rows) == 1
             and search_text
             and rows[0]["reader_id"] == search_text
         ):
@@ -4401,6 +4600,11 @@ class TelaBancoDados(Screen):
         if record is None:
             return False
         self.ids.db_reader_search.text = reader_id
+        if record["reader_id"] == self._editing_reader_id:
+            # Mesma leitora já em edição: sair do campo Reader não pode
+            # apagar o RCF que o operador acabou de digitar.
+            self.pesquisar_leitoras(selecionar=False)
+            return True
         self.selecionar_leitora(record)
         return True
 

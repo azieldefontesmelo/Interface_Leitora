@@ -99,6 +99,9 @@ class InterfaceModeTestCase(unittest.TestCase):
         self.main.current_measurement_id = None
         self.main.applied_parameters = None
         self.main._resetar_estado_alta_dose()
+        self.main.high_dose_filter_moved = False
+        if self.main.mixed_dose_popup is not None:
+            self.main.mixed_dose_popup.dismiss()
         if self.main.high_dose_filter_reminder_popup is not None:
             self.main.high_dose_filter_reminder_popup.dismiss()
         self.main.last_dose_details = None
@@ -334,12 +337,13 @@ class InterfaceModeTestCase(unittest.TestCase):
                 self.assertIsNone(self.main.log_arquivo)
                 self.assertEqual(self.main.high_dose_state, interface_OSL.ESTADO_LEITURA_NORMAL)
                 self.assertEqual(serial_port.writes[-1], b"#S1%M1G4L03000P4Z05000Q4&")
-                self.assertEqual(popup.title, "Fechar filtro")
+                self.assertEqual(popup.title, "Voltar o filtro")
                 popup_text = "\n".join(
                     widget.text for widget in popup.content.children
                     if hasattr(widget, "text")
                 )
-                self.assertIn("Feche o filtro antes de iniciar a próxima leitura.", popup_text)
+                self.assertIn("A leitura de alta dose foi concluída.", popup_text)
+                self.assertIn("Volte o filtro para a posição de saturação", popup_text)
                 self.assertFalse(popup.auto_dismiss)
                 self.assertTrue(popup._handle_keyboard(None, 27))
                 self.main.fechar_log()
@@ -363,7 +367,9 @@ class InterfaceModeTestCase(unittest.TestCase):
         self.assertEqual(self.database.get_measurement(measurement_id)["status"], "CONCLUIDO")
         self.assertIsNone(self.main.high_dose_filter_reminder_popup)
 
-    def test_unsuccessful_high_dose_does_not_show_completion_reminder(self):
+    def test_unsuccessful_high_dose_still_reminds_to_return_filter(self):
+        # O filtro já foi movido; a próxima leitura normal sairia errada se o
+        # operador não o voltar, mesmo que a leitura de alta dose falhe.
         for ending in ("stop", "saturation", "save_error"):
             with self.subTest(ending=ending):
                 self.main.serial_connection = FakeSerial()
@@ -382,7 +388,58 @@ class InterfaceModeTestCase(unittest.TestCase):
                         self.main.processar_frame("#L1%I0000000&")
                 expected_status = "INTERROMPIDO" if ending == "stop" else "ERRO"
                 self.assertEqual(self.database.get_measurement(measurement_id)["status"], expected_status)
-                self.assertIsNone(self.main.high_dose_filter_reminder_popup)
+                popup = self.main.high_dose_filter_reminder_popup
+                self.assertIsNotNone(popup)
+                popup_text = "\n".join(
+                    widget.text for widget in popup.content.children
+                    if hasattr(widget, "text")
+                )
+                self.assertIn("encerrada sem concluir", popup_text)
+                self.assertIn("Volte o filtro para a posição de saturação", popup_text)
+                popup.dismiss()
+                self.assertFalse(self.main.high_dose_filter_moved)
+
+    def test_manual_high_dose_stops_current_reading_before_config(self):
+        serial_port = FakeSerial()
+        self.main.serial_connection = serial_port
+        self.main.ids.nome_arquivo_input.text = "manual-high-dose.txt"
+        self.main.botao_leitura()
+        self.main.processar_frame("#L1%A50&")
+        writes_before = len(serial_port.writes)
+
+        self.assertTrue(self.main.acionar_alta_dose_manual())
+
+        new_writes = serial_port.writes[writes_before:]
+        self.assertEqual(
+            new_writes,
+            [
+                interface_OSL.COMANDOS_SUDO["stop"].encode("ascii"),
+                interface_OSL.COMANDO_CONFIG_ALTA_DOSE.encode("ascii"),
+            ],
+        )
+        self.assertEqual(
+            self.main.high_dose_state,
+            interface_OSL.ESTADO_ALTA_DOSE_AGUARDANDO_FILTRO,
+        )
+        # O fim de leitura provocado pelo stop chega com o popup aberto e não
+        # pode encerrar nem somar nada.
+        self.main.processar_frame("#L1%A999&")
+        self.main.processar_frame("#L1%I0001101&")
+        self.assertEqual(self.main.soma, 0)
+        self.assertIsNotNone(self.main.log_arquivo)
+
+        # Um segundo clique não reenvia stop nem configuração.
+        self.assertTrue(self.main.acionar_alta_dose_manual())
+        self.assertEqual(len(serial_port.writes), writes_before + 2)
+        self.main.botao_stop()
+
+    def test_manual_high_dose_without_reading_only_informs(self):
+        serial_port = FakeSerial()
+        self.main.serial_connection = serial_port
+        self.assertFalse(self.main.acionar_alta_dose_manual())
+        self.assertEqual(serial_port.writes, [])
+        self.assertEqual(self.main.high_dose_state, interface_OSL.ESTADO_LEITURA_NORMAL)
+        self.assertIn("Inicie a leitura", self.main.ids.status_label.text)
 
     def test_fled_is_loaded_edited_and_persisted_per_pled(self):
         setup = self.root.get_screen("parametros")
@@ -1137,7 +1194,7 @@ class InterfaceModeTestCase(unittest.TestCase):
         self.assertEqual(self.database.get_dosimeter("0123456789")["bl_hp007"], 201)
         self.assertIsNone(self.main.baseline_save_popup)
 
-    def test_low_hp007_dose_also_asks_to_save_baseline_counts(self):
+    def test_mixed_low_and_high_dose_does_not_offer_baseline(self):
         self.main.selecionar_modo("DOSIMETER_ID")
         self.main.serial_connection = FakeSerial()
         self.main.ids.reader_spinner.text = "3001A01"
@@ -1160,14 +1217,24 @@ class InterfaceModeTestCase(unittest.TestCase):
         self.assertGreater(history["hp10_dos"], 0.01)
         self.assertLess(history["hp007_dos"], 0.01)
         self.assertEqual(history["status_dos"], "Need to Erase")
-        self.assertIsNotNone(self.main.baseline_save_popup)
+        # O banco recusa salvar este par como BL (uma grandeza tem dose);
+        # oferecer a opção fazia o "Sim" falhar sem gravar nada.
+        self.assertIsNone(self.main.baseline_save_popup)
+        popup = self.main.mixed_dose_popup
+        self.assertIsNotNone(popup)
         popup_text = "\n".join(
-            child.text
-            for child in self.main.baseline_save_popup.content.children
-            if hasattr(child, "text")
+            child.text for child in popup.content.children if hasattr(child, "text")
         )
+        self.assertIn("salva no histórico", popup_text)
         self.assertIn("Hp(0,07)", popup_text)
-        self.main.baseline_save_popup.dismiss()
+        popup.dismiss()
+        self.assertIsNone(self.main.mixed_dose_popup)
+        with self.assertRaises(ValueError):
+            self.database.save_personal_dose_as_baseline(history["id"])
+        self.assertEqual(
+            self.database.get_dosimeter("0123456789")["bl_hp007"],
+            200,
+        )
 
     def test_high_hp007_dose_also_requires_new_reading(self):
         self.main.selecionar_modo("DOSIMETER_ID")
@@ -1475,6 +1542,174 @@ class InterfaceModeTestCase(unittest.TestCase):
         self.assertEqual(record["status"], "CONCLUIDO")
         self.assertIn("Fim sinalizado", record["notes"])
         self.assertIsNone(self.main.current_measurement_id)
+
+
+    def _validar_dosimetro_padrao(self):
+        self.main.selecionar_modo("DOSIMETER_ID")
+        self.main.serial_connection = FakeSerial()
+        self.main.ids.reader_spinner.text = "3001A01"
+        self.main.ids.dosimeter_id_input.text = "0123456789"
+        self.assertTrue(self.main.confirmar_codigo_dosimetro())
+
+    def _ler_grandeza(self, count):
+        self.main.botao_leitura()
+        self.main.processar_frame(f"#L1%A{count}")
+        self.main.processar_frame("#L1%E45")
+        self.main.f_fechar_log = True
+        self.main.processar_frame("#L1%D471")
+
+    def test_returning_to_dosimeter_mode_revalidates_code_in_field(self):
+        self._validar_dosimetro_padrao()
+        self.main.selecionar_modo("MANUAL")
+        self.assertEqual(self.main.ids.dosimeter_id_input.text, "0123456789")
+
+        self.main.selecionar_modo("DOSIMETER_ID")
+
+        self.assertTrue(self.main.start_allowed)
+        self.assertFalse(self.main.ids.start_button.disabled)
+        self.assertIn("Dosímetro válido", self.main.dosimeter_status)
+
+    def test_coming_back_from_other_screen_revalidates_code(self):
+        self._validar_dosimetro_padrao()
+        self.main._invalidar_dosimetro("Aguardando leitura do código de barras")
+        self.assertFalse(self.main.start_allowed)
+
+        self.main.on_pre_enter()
+
+        self.assertTrue(self.main.start_allowed)
+
+    def test_reader_rcf_changed_after_scan_is_used_on_next_start(self):
+        self._validar_dosimetro_padrao()
+        self.database.update_reader(
+            "3001A01",
+            rcf=0.0000105,
+            begin_date="2025-01-01",
+            end_date=None,
+            active=True,
+        )
+
+        self.main.botao_leitura()
+
+        measurement = self.database.get_measurement(
+            self.main.current_measurement_id
+        )
+        self.assertEqual(measurement["rcf_applied"], 0.0000105)
+        self.assertEqual(self.main.loaded_rcf, "1.05e-05")
+        self.main.botao_stop()
+
+    def test_reader_rcf_changed_during_session_applies_to_second_channel(self):
+        self._validar_dosimetro_padrao()
+        self._ler_grandeza(1000)
+        self.assertTrue(self.main.test_session_active)
+        self.database.update_reader(
+            "3001A01",
+            rcf=0.000014,
+            begin_date="2025-01-01",
+            end_date=None,
+            active=True,
+        )
+
+        self.main.botao_leitura()
+
+        measurement = self.database.get_measurement(
+            self.main.current_measurement_id
+        )
+        self.assertEqual(measurement["dose_channel"], "HP007")
+        self.assertEqual(measurement["rcf_applied"], 0.000014)
+        self.main.botao_stop()
+
+    def test_saving_typed_existing_reader_updates_rcf(self):
+        self.bank.nova_leitora()
+        self.bank.ids.db_reader_id.text = "3001A01"
+        self.bank.ids.db_reader_rcf.text = "1,05e-5"
+        self.bank.ids.db_reader_begin.text = "01/01/2025"
+
+        self.bank.salvar_leitora()
+
+        self.assertIn("atualizada", self.bank.reader_message)
+        self.assertEqual(self.database.get_reader("3001A01")["rcf"], 0.0000105)
+
+    def test_leaving_reader_field_keeps_rcf_being_edited(self):
+        self.assertTrue(self.bank.carregar_leitora_por_id("3001A01"))
+        self.bank.ids.db_reader_rcf.text = "1.05e-5"
+
+        self.assertTrue(self.bank.carregar_leitora_por_id("3001A01"))
+        self.assertEqual(self.bank.ids.db_reader_rcf.text, "1.05e-5")
+
+        self.bank.salvar_leitora()
+        self.assertEqual(self.database.get_reader("3001A01")["rcf"], 0.0000105)
+
+    def test_reading_dosimeter_id_refreshes_table_below(self):
+        self.database.register_dosimeter(
+            "1111111111",
+            ecc_hp10=2,
+            ecc_hp007=2,
+            begin_date="2025-01-01",
+        )
+        self.bank.ids.db_dosimeter_search.text = "0123456789"
+        self.bank.pesquisar_dosimetros()
+
+        self.assertTrue(self.bank.carregar_dosimetro_por_id("1111111111"))
+
+        records = [
+            row.record
+            for row in self.bank.ids.db_dosimeter_results.children
+            if getattr(row, "record", None)
+        ]
+        self.assertEqual([r["dosimeter_id"] for r in records], ["1111111111"])
+        self.assertEqual(self.bank.ids.db_dosimeter_ecc_hp10.text, "2")
+        self.assertEqual(self.bank.dosimeter_count, "1 registros")
+
+    def test_leaving_dosimeter_field_keeps_values_being_edited(self):
+        self.assertTrue(self.bank.carregar_dosimetro_por_id("0123456789"))
+        self.bank.ids.db_dosimeter_bl_hp10.text = "321"
+
+        self.assertTrue(self.bank.carregar_dosimetro_por_id("0123456789"))
+
+        self.assertEqual(self.bank.ids.db_dosimeter_bl_hp10.text, "321")
+
+    def test_finish_reading_with_only_one_channel(self):
+        self._validar_dosimetro_padrao()
+        self._ler_grandeza(1000)
+        self.assertTrue(self.main.hp10_complete)
+        self.assertTrue(self.main.test_session_active)
+        self.assertFalse(self.main.ids.finish_test_button.disabled)
+        self.assertIn("Finalizar leitura", self.main.dosimeter_status)
+        self.assertEqual(self.database.search_personal_doses(), [])
+
+        self.assertTrue(self.main.finalizar_teste())
+
+        history = self.database.search_personal_doses()
+        self.assertEqual(len(history), 1)
+        self.assertIsNotNone(history[0]["hp10_dos"])
+        self.assertIsNone(history[0]["hp007_dos"])
+        self.assertIsNone(history[0]["hp007_measurement_id"])
+        self.assertFalse(self.main.test_session_active)
+        self.assertFalse(self.main.hp10_complete)
+        self.assertEqual(self.main.ids.dosimeter_id_input.text, "")
+        self.assertTrue(self.main.ids.finish_test_button.disabled)
+        self.assertIsNone(self.main.baseline_save_popup)
+        self.assertIsNone(self.main.mixed_dose_popup)
+
+    def test_finish_reading_without_completed_channel_saves_nothing(self):
+        self._validar_dosimetro_padrao()
+        self.main.botao_leitura()
+        self.main.processar_frame("#L1%A100")
+        self.main.botao_stop()
+        self.assertTrue(self.main.test_session_active)
+
+        self.assertTrue(self.main.finalizar_teste())
+
+        self.assertEqual(self.database.search_personal_doses(), [])
+        self.assertFalse(self.main.test_session_active)
+        self.assertIn("nada foi gravado", self.main.ids.status_label.text)
+
+    def test_finish_reading_is_blocked_during_acquisition(self):
+        self._validar_dosimetro_padrao()
+        self.main.botao_leitura()
+        self.assertFalse(self.main.finalizar_teste())
+        self.assertTrue(self.main.test_session_active)
+        self.main.botao_stop()
 
 
 if __name__ == "__main__":
